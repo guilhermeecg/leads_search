@@ -1,0 +1,61 @@
+version: "3.8"
+
+services:
+  db:
+    image: mariadb:10.6
+    container_name: leads_db
+    environment:
+      MYSQL_ROOT_PASSWORD: root
+      MYSQL_DATABASE: leads
+      MYSQL_USER: leads
+      MYSQL_PASSWORD: leads
+    ports:
+      - "3311:3306"
+    volumes:
+      - db_data:/var/lib/mysql
+    restart: unless-stopped
+
+  n8n:
+    image: n8nio/n8n:latest
+    container_name: n8n
+    ports:
+      - "5678:5678"
+    environment:
+      N8N_HOST: localhost
+      N8N_PORT: 5678
+      N8N_PROTOCOL: http
+      GENERIC_TIMEZONE: America/Sao_Paulo
+
+      # Banco interno do n8n (vamos deixar SQLite padrão)
+      # se quiser Postgres depois, é só adicionar outro serviço
+
+      # Suas keys (ou coloca via UI de credenciais)
+      SERPAPI_API_KEY: "${SERPAPI_API_KEY}"
+      OPENAI_API_KEY: "${OPENAI_API_KEY}"
+
+    volumes:
+      - n8n_data:/home/node/.n8n
+    restart: unless-stopped
+
+  php:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: leads_php
+    depends_on:
+      - db
+    volumes:
+      - ./backend/public:/var/www/html
+      - ./backend/src:/var/www/src
+    environment:
+      DB_HOST: db
+      DB_NAME: leads
+      DB_USER: leads
+      DB_PASS: leads
+    ports:
+      - "8080:80"
+    restart: unless-stopped
+
+volumes:
+  db_data:
+  n8n_data:
