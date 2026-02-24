@@ -1,11 +1,12 @@
-FROM php:7.1-apache
+FROM php:8.2-apache
 
-# Instalar extensões necessárias
+RUN apt-get update && apt-get install -y \ 
+    libzip-dev \ 
+    unzip && rm -rf /var/lib/apt/lists/*
+
 RUN docker-php-ext-install pdo pdo_mysql mysqli
 
-# Ativar mod_rewrite (opcional mas útil)
 RUN a2enmod rewrite
 
-# Copia o código
 COPY public /var/www/html
 COPY src /var/www/src

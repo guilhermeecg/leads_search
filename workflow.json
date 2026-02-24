@@ -1,0 +1,181 @@
+{
+  "name": "Leads Vidraçarias e Serralherias v4",
+  "active": false,
+  "nodes": [
+    {
+      "parameters": {},
+      "id": "n01",
+      "name": "Iniciar",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [0, 0]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Gera combinações cidade/bairro/página\nconst seg  = $env.SEGMENTO_PADRAO || 'vidraçaria serralheria alumínio esquadria';\nconst maxP = Math.max(1, Math.min(Number($env.MAX_PAGINAS) || 2, 10));\nconst cnpjOn = ($env.ENABLE_CNPJ_LOOKUP || '').toLowerCase() === 'true';\n\nlet cidades;\ntry {\n  cidades = $env.CIDADES_JSON\n    ? JSON.parse($env.CIDADES_JSON)\n    : [{ cidade: 'Florianópolis', estado: 'SC', bairros: [null] }];\n} catch(e) { throw new Error('CIDADES_JSON inválido: ' + e.message); }\n\nconst out = [];\nfor (const c of cidades) {\n  const bairros = (c.bairros && c.bairros.length) ? c.bairros : [null];\n  for (const bairro of bairros) {\n    for (let p = 0; p < maxP; p++) {\n      const term = [seg, bairro, c.cidade, c.estado].filter(Boolean).join(' ');\n      out.push({ json: { search_term: term, cidade: c.cidade, estado: c.estado,\n        bairro: bairro || null, start: p * 20, page: p + 1, lookup_cnpj: cnpjOn } });\n    }\n  }\n}\nreturn out;"
+      },
+      "id": "n02",
+      "name": "Configurar Buscas",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [240, 0]
+    },
+    {
+      "parameters": {
+        "url": "https://serpapi.com/search.json",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            { "name": "engine",  "value": "google_maps" },
+            { "name": "type",    "value": "search" },
+            { "name": "q",       "value": "={{ $json.search_term }}" },
+            { "name": "hl",      "value": "pt" },
+            { "name": "gl",      "value": "br" },
+            { "name": "start",   "value": "={{ $json.start }}" },
+            { "name": "api_key", "value": "={{ $env.SERPAPI_API_KEY }}" }
+          ]
+        },
+        "options": { "responseFormat": "json" }
+      },
+      "id": "n03",
+      "name": "Buscar Maps (SerpAPI)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [480, 0]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// Expande todas as respostas SerpAPI em leads individuais.\n// Usa $input.all() pra processar todos os batches de uma vez.\nfunction detectWpp(phone) {\n  const d = (phone || '').replace(/\\D/g, '');\n  return (d.length === 13 && d.startsWith('55') && d[4] === '9') || (d.length === 11 && d[2] === '9');\n}\n\nfunction normalizarNome(nome) {\n  if (!nome) return '';\n  return nome.normalize('NFD').replace(/[\\u0300-\\u036f]/g, '')\n    .toLowerCase().replace(/[^a-z0-9\\s]/g, '').replace(/\\s+/g, ' ').trim();\n}\n\nconst allInputs  = $input.all();\nconst allConfigs = $('Configurar Buscas').all();\nconst out = [];\n\nfor (let i = 0; i < allInputs.length; i++) {\n  const serpRes = allInputs[i].json;\n  const cfg     = (allConfigs[i] || allConfigs[0]).json;\n  const results = serpRes.local_results || [];\n\n  for (const r of results) {\n    const tw = detectWpp(r.phone || '');\n    out.push({ json: {\n      external_id: r.data_id || r.data_cid || r.place_id || ('pos_' + r.position),\n      nome:        normalizarNome(r.title),\n      telefone:    r.phone    || null,\n      tem_whatsapp:    tw,\n      whatsapp_status: tw ? 'valid' : 'unknown',\n      site:        r.website  || null,\n      url_maps:    r.links?.place || null,\n      endereco:    r.address  || null,\n      bairro:      cfg.bairro || null,\n      cidade:      cfg.cidade,\n      estado:      cfg.estado,\n      pais:        'BR',\n      categoria:   r.type || (Array.isArray(r.types) ? r.types.join(', ') : null),\n      rating:      r.rating  || null,\n      reviews:     r.reviews || null,\n      latitude:    r.gps_coordinates?.latitude  || null,\n      longitude:   r.gps_coordinates?.longitude || null,\n      fonte:       'serpapi_google_maps',\n      search_term: cfg.search_term,\n      lookup_cnpj: cfg.lookup_cnpj,\n      cnpj:        null,\n      _cnpj_q:     '\"' + r.title + '\" CNPJ ' + cfg.cidade + ' ' + cfg.estado,\n    }});\n  }\n}\nreturn out;"
+      },
+      "id": "n04",
+      "name": "Normalizar Resultados",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [720, 0]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Per-item: roda uma vez por lead. $json = lead atual.\nconst lead = $json;\nconst enableAI = ($env.ENABLE_AI_FILTER || 'true').toLowerCase() !== 'false';\n\n// Qualidade por código: determinístico, não depende de IA\nfunction calcQualidade(rating, reviews) {\n  if (rating == null) return 'media';\n  if (rating >= 4.3 && (reviews || 0) >= 10) return 'alta';\n  if (rating < 3.0) return 'baixa';\n  return 'media';\n}\n\nfunction detectWpp(tel) {\n  const d = (tel || '').replace(/\\D/g, '');\n  return (d.length === 13 && d.startsWith('55') && d[4] === '9') || (d.length === 11 && d[2] === '9');\n}\n\nconst qualidade = calcQualidade(lead.rating, lead.reviews);\nconst mob = detectWpp(lead.telefone);\n\nif (!enableAI) {\n  return { json: { ...lead, qualidade, observacoes: null,\n    tem_whatsapp: mob, whatsapp_status: mob ? 'valid' : 'invalid' } };\n}\n\n// Filtragem por segmento via IA (somente se ENABLE_AI_FILTER=true)\nconst prompt = 'Você é um classificador de leads B2B. Segmento alvo: vidraçaria, serralheria, esquadrias de alumínio, vidro temperado, box banheiro, fachada ACM. Responda SOMENTE com JSON válido sem markdown, formato: {\"eh_segmento_alvo\": boolean, \"observacoes\": \"string max 80 chars\"}. Marque eh_segmento_alvo=false apenas se a empresa for claramente fora do segmento (açougue, farmácia, mercado, restaurante, etc.).';\nconst key = $env.OPENAI_API_KEY;\n\nlet observacoes = null, ehSegmento = true;\ntry {\n  const payload = { nome: lead.nome, categoria: lead.categoria, endereco: lead.endereco };\n  const r = await $helpers.httpRequest({\n    method: 'POST',\n    url: 'https://api.openai.com/v1/chat/completions',\n    headers: { Authorization: 'Bearer ' + key },\n    body: { model: 'gpt-4o-mini', max_tokens: 80,\n      messages: [{ role: 'system', content: prompt },\n                 { role: 'user', content: JSON.stringify(payload) }] },\n    json: true,\n  });\n  const raw = r.choices?.[0]?.message?.content || '';\n  const s = raw.replace(/^```(?:json)?\\s*/i,'').replace(/\\s*```$/,'').trim();\n  const llm = JSON.parse(s);\n  ehSegmento = llm.eh_segmento_alvo !== false;\n  observacoes = llm.observacoes || null;\n} catch { /* erro: mantém o lead por segurança */ }\n\nif (!ehSegmento) return null;\n\nreturn { json: { ...lead, qualidade, observacoes,\n  tem_whatsapp: mob, whatsapp_status: mob ? 'valid' : 'invalid' } };"
+      },
+      "id": "n06",
+      "name": "Classificar e Preparar",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [960, 0]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "typeValidation": "loose", "version": 3 },
+          "conditions": [
+            { "id": "c1", "leftValue": "={{ $json.lookup_cnpj }}", "rightValue": true,
+              "operator": { "type": "boolean", "operation": "equals" } },
+            { "id": "c2", "leftValue": "={{ !!$json.cnpj }}", "rightValue": false,
+              "operator": { "type": "boolean", "operation": "equals" } }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "n07",
+      "name": "Buscar CNPJ?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [1200, 0]
+    },
+    {
+      "parameters": {
+        "url": "https://serpapi.com/search.json",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            { "name": "engine",  "value": "google" },
+            { "name": "q",       "value": "={{ $json._cnpj_q }}" },
+            { "name": "num",     "value": "5" },
+            { "name": "hl",      "value": "pt" },
+            { "name": "gl",      "value": "br" },
+            { "name": "api_key", "value": "={{ $env.SERPAPI_API_KEY }}" }
+          ]
+        },
+        "options": { "responseFormat": "json" }
+      },
+      "id": "n08",
+      "name": "Buscar CNPJ (SerpAPI)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [1440, -200]
+    },
+    {
+      "parameters": {
+        "jsCode": "const lead = $('Buscar CNPJ?').item.json;\nconst orgs = $json.organic_results || [];\nconst text = orgs.map(o => (o.title||'') + ' ' + (o.snippet||'')).join(' ');\nconst m    = text.match(/\\b(\\d{2}\\.?\\d{3}\\.?\\d{3}[\\/]?\\d{4}-?\\d{2})\\b/);\nconst cnpj = m ? m[1].replace(/\\D/g,'') : null;\nreturn [{ json: { ...lead, cnpj } }];"
+      },
+      "id": "n09",
+      "name": "Extrair CNPJ",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1680, -200]
+    },
+    {
+      "parameters": {
+        "url": "={{ 'https://brasilapi.com.br/api/cnpj/v1/' + $json.cnpj }}",
+        "options": { "responseFormat": "json", "ignoreResponseCode": true }
+      },
+      "id": "n10",
+      "name": "Validar CNPJ (BrasilAPI)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [1920, -200],
+      "continueOnFail": true
+    },
+    {
+      "parameters": {
+        "jsCode": "const bra  = $json;\nconst lead = $('Extrair CNPJ').item.json;\nconst ok   = bra && bra.cnpj && typeof bra.razao_social === 'string';\nreturn [{ json: { ...lead,\n  cnpj:                     ok ? lead.cnpj                                : null,\n  cnpj_razao_social:        ok ? (bra.razao_social                 || null) : null,\n  cnpj_nome_fantasia:       ok ? (bra.nome_fantasia                || null) : null,\n  cnpj_situacao:            ok ? (bra.descricao_situacao_cadastral || null) : null,\n  cnpj_abertura:            ok ? (bra.data_inicio_atividade        || null) : null,\n  cnpj_atividade_principal: ok ? (bra.cnae_fiscal_descricao        || null) : null,\n} }];"
+      },
+      "id": "n11",
+      "name": "Mesclar CNPJ",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2160, -200]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO leads (\n  external_id, nome, telefone, tem_whatsapp, whatsapp_status, whatsapp_checked_at,\n  email, site, url_maps, endereco, bairro, cidade, estado, pais,\n  categoria, rating, reviews, latitude, longitude,\n  cnpj, cnpj_razao_social, cnpj_nome_fantasia, cnpj_situacao, cnpj_abertura, cnpj_atividade_principal,\n  fonte, qualidade, observacoes, search_term\n) VALUES (\n  '{{ ($json.external_id || '').replace(/'/g, \"''\") }}',\n  '{{ ($json.nome || '').replace(/'/g, \"''\") }}',\n  {{ $json.telefone ? `'${($json.telefone || '').replace(/'/g, \"''\")}'` : 'NULL' }},\n  {{ $json.tem_whatsapp ? 1 : 0 }},\n  '{{ $json.whatsapp_status || 'unknown' }}',\n  NULL, NULL,\n  {{ $json.site     ? `'${($json.site     || '').replace(/'/g, \"''\")}'` : 'NULL' }},\n  {{ $json.url_maps ? `'${($json.url_maps || '').replace(/'/g, \"''\")}'` : 'NULL' }},\n  {{ $json.endereco ? `'${($json.endereco || '').replace(/'/g, \"''\")}'` : 'NULL' }},\n  {{ $json.bairro   ? `'${($json.bairro   || '').replace(/'/g, \"''\")}'` : 'NULL' }},\n  {{ $json.cidade   ? `'${($json.cidade   || '').replace(/'/g, \"''\")}'` : 'NULL' }},\n  {{ $json.estado   ? `'${($json.estado   || '').replace(/'/g, \"''\")}'` : 'NULL' }},\n  'BR',\n  {{ $json.categoria ? `'${($json.categoria || '').replace(/'/g, \"''\")}'` : 'NULL' }},\n  {{ $json.rating   != null ? $json.rating   : 'NULL' }},\n  {{ $json.reviews  != null ? $json.reviews  : 'NULL' }},\n  {{ $json.latitude  != null ? $json.latitude  : 'NULL' }},\n  {{ $json.longitude != null ? $json.longitude : 'NULL' }},\n  {{ $json.cnpj ? `'${$json.cnpj}'` : 'NULL' }},\n  {{ $json.cnpj_razao_social        ? `'${($json.cnpj_razao_social        || '').replace(/'/g, \"''\")}'` : 'NULL' }},\n  {{ $json.cnpj_nome_fantasia       ? `'${($json.cnpj_nome_fantasia       || '').replace(/'/g, \"''\")}'` : 'NULL' }},\n  {{ $json.cnpj_situacao            ? `'${($json.cnpj_situacao            || '').replace(/'/g, \"''\")}'` : 'NULL' }},\n  {{ $json.cnpj_abertura            ? `'${$json.cnpj_abertura}'`           : 'NULL' }},\n  {{ $json.cnpj_atividade_principal ? `'${($json.cnpj_atividade_principal || '').replace(/'/g, \"''\")}'` : 'NULL' }},\n  'serpapi_google_maps',\n  {{ $json.qualidade   ? `'${$json.qualidade}'`                                        : 'NULL' }},\n  {{ $json.observacoes ? `'${($json.observacoes || '').replace(/'/g, \"''\")}'`          : 'NULL' }},\n  {{ $json.search_term ? `'${($json.search_term || '').replace(/'/g, \"''\")}'`         : 'NULL' }}\n)\nON DUPLICATE KEY UPDATE\n  nome             = VALUES(nome),\n  telefone         = COALESCE(VALUES(telefone),  telefone),\n  tem_whatsapp     = VALUES(tem_whatsapp),\n  whatsapp_status  = VALUES(whatsapp_status),\n  site             = COALESCE(VALUES(site),      site),\n  url_maps         = COALESCE(VALUES(url_maps),  url_maps),\n  endereco         = COALESCE(VALUES(endereco),  endereco),\n  bairro           = COALESCE(VALUES(bairro),    bairro),\n  cidade           = COALESCE(VALUES(cidade),    cidade),\n  estado           = COALESCE(VALUES(estado),    estado),\n  categoria        = COALESCE(VALUES(categoria), categoria),\n  rating           = VALUES(rating),\n  reviews          = VALUES(reviews),\n  latitude         = COALESCE(VALUES(latitude),  latitude),\n  longitude        = COALESCE(VALUES(longitude), longitude),\n  cnpj                     = COALESCE(VALUES(cnpj),                     cnpj),\n  cnpj_razao_social        = COALESCE(VALUES(cnpj_razao_social),        cnpj_razao_social),\n  cnpj_nome_fantasia       = COALESCE(VALUES(cnpj_nome_fantasia),       cnpj_nome_fantasia),\n  cnpj_situacao            = COALESCE(VALUES(cnpj_situacao),            cnpj_situacao),\n  cnpj_abertura            = COALESCE(VALUES(cnpj_abertura),            cnpj_abertura),\n  cnpj_atividade_principal = COALESCE(VALUES(cnpj_atividade_principal), cnpj_atividade_principal),\n  qualidade    = COALESCE(VALUES(qualidade),   qualidade),\n  observacoes  = COALESCE(VALUES(observacoes), observacoes),\n  updated_at   = NOW();",
+        "options": {}
+      },
+      "id": "n12",
+      "name": "Salvar Lead",
+      "type": "n8n-nodes-base.mySql",
+      "typeVersion": 2.5,
+      "position": [2400, 0],
+      "credentials": {
+        "mySql": { "id": "ivScjGEZct2Ijz5i", "name": "MySQL account" }
+      }
+    }
+  ],
+  "connections": {
+    "Iniciar":               { "main": [[{ "node": "Configurar Buscas",     "type": "main", "index": 0 }]] },
+    "Configurar Buscas":     { "main": [[{ "node": "Buscar Maps (SerpAPI)", "type": "main", "index": 0 }]] },
+    "Buscar Maps (SerpAPI)": { "main": [[{ "node": "Normalizar Resultados", "type": "main", "index": 0 }]] },
+    "Normalizar Resultados": { "main": [[{ "node": "Classificar e Preparar","type": "main", "index": 0 }]] },
+    "Classificar e Preparar":{ "main": [[{ "node": "Buscar CNPJ?",          "type": "main", "index": 0 }]] },
+    "Buscar CNPJ?": {
+      "main": [
+        [{ "node": "Buscar CNPJ (SerpAPI)", "type": "main", "index": 0 }],
+        [{ "node": "Salvar Lead",           "type": "main", "index": 0 }]
+      ]
+    },
+    "Buscar CNPJ (SerpAPI)":  { "main": [[{ "node": "Extrair CNPJ",          "type": "main", "index": 0 }]] },
+    "Extrair CNPJ":           { "main": [[{ "node": "Validar CNPJ (BrasilAPI)","type": "main", "index": 0 }]] },
+    "Validar CNPJ (BrasilAPI)":{ "main": [[{ "node": "Mesclar CNPJ",         "type": "main", "index": 0 }]] },
+    "Mesclar CNPJ":           { "main": [[{ "node": "Salvar Lead",           "type": "main", "index": 0 }]] }
+  },
+  "settings": { "executionOrder": "v1", "saveManualExecutions": true },
+  "pinData": {},
+  "versionId": "v4",
+  "meta": { "instanceId": "2292bf597c3de107d46c915df8323eeb63a2c33ec2ad625102ba6e5d3873c22a" },
+  "id": "FfDP4LvFNtDHPS99",
+  "tags": []
+}

@@ -13,11 +13,21 @@ services:
       - "3311:3306"
     volumes:
       - db_data:/var/lib/mysql
+      # Executa scripts de inicialização (schema.sql) na primeira subida
+      - ./sql:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-uroot", "-proot"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
     restart: unless-stopped
 
   n8n:
     image: n8nio/n8n:latest
     container_name: n8n
+    depends_on:
+      db:
+        condition: service_healthy
     ports:
       - "5678:5678"
     environment:
@@ -25,13 +35,22 @@ services:
       N8N_PORT: 5678
       N8N_PROTOCOL: http
       GENERIC_TIMEZONE: America/Sao_Paulo
+      # Permitir que nodes de código acessem variáveis de ambiente (n8n >= v1.48 bloqueia por padrão)
+      N8N_BLOCK_ENV_ACCESS_IN_NODE: "false"
+      # Lista branca de variáveis que podem ser lidas via $env
+      N8N_ENV_ALLOWLIST: "SERPAPI_API_KEY,OPENAI_API_KEY,SEGMENTO_PADRAO,CIDADES_JSON,MAX_PAGINAS,ENABLE_CNPJ_LOOKUP,ENABLE_AI_FILTER"
 
       # Banco interno do n8n (vamos deixar SQLite padrão)
       # se quiser Postgres depois, é só adicionar outro serviço
 
-      # Suas keys (ou coloca via UI de credenciais)
+      # Suas keys e configurações de busca
       SERPAPI_API_KEY: "${SERPAPI_API_KEY}"
       OPENAI_API_KEY: "${OPENAI_API_KEY}"
+      SEGMENTO_PADRAO: "${SEGMENTO_PADRAO}"
+      CIDADES_JSON: "${CIDADES_JSON}"
+      MAX_PAGINAS: "${MAX_PAGINAS}"
+      ENABLE_CNPJ_LOOKUP: "${ENABLE_CNPJ_LOOKUP}"
+      ENABLE_AI_FILTER: "${ENABLE_AI_FILTER}"
 
     volumes:
       - n8n_data:/home/node/.n8n
@@ -43,7 +62,8 @@ services:
       dockerfile: Dockerfile
     container_name: leads_php
     depends_on:
-      - db
+      db:
+        condition: service_healthy
     volumes:
       - ./backend/public:/var/www/html
       - ./backend/src:/var/www/src
